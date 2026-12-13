@@ -182,6 +182,11 @@ void SPUCore::Reset()
     m_xaMasterGain = 1.0;
     m_cdQueue.clear();
     m_cdQueueDouble.clear();
+    m_limiterGain = 1.0;
+    m_stealFadeL = 0.0;
+    m_stealFadeR = 0.0;
+    m_stealFadeRem = 0;
+    m_stealFadeTotal = 0;
     m_nativePhase = 0;
     m_referenceSincProcessCount = 0;
     for (int i = 0; i < kNumVoices; ++i)
@@ -600,6 +605,11 @@ int32_t SPUCore::GetVoiceLastOutputX(int voiceIndex) const
 
 void SPUCore::KeyOnVoice(SPUVoiceState& v, int voiceIndex)
 {
+    if (m_declickEnabled && v.envLevel > 0)
+        TriggerVoiceStealFade(v.lastMixL, v.lastMixR);
+    v.lastMixL = 0.0;
+    v.lastMixR = 0.0;
+
     v.curAddr = v.attr.addr & (kSpuRamSize - 1u);
     v.repeatAddr = v.attr.loop_addr & (kSpuRamSize - 1u);
     v.adpcmHist1 = 0;
@@ -807,6 +817,7 @@ void SPUCore::EnsureIdealState()
     ideal.depthRight = m_reverbAttr.depth.right;
     ideal.enabled = m_reverbMasterEnable;
     m_idealReverb->SetPsyQParameters(ideal);
+    m_idealReverb->SetSmoothUpsample(m_modernReverbMatch || m_declickEnabled);
 }
 
 void SPUCore::SyncReferenceReverbParams()
@@ -1070,7 +1081,7 @@ void SPUCore::ClearCdQueue()
 // SPU-ADPCM decode (block-on-demand)
 // ---------------------------------------------------------------------------
 
-void SPUCore::DecodeAdpcmBlock(SPUVoiceState& v, int voiceIndex)
+void SPUCore::DecodeAdpcmBlock(SPUVoiceState& v, int voiceIndex, const int16_t* loopPrevSample)
 {
     if (v.ovrPcm != nullptr)
     {
@@ -1176,6 +1187,24 @@ void SPUCore::DecodeAdpcmBlock(SPUVoiceState& v, int voiceIndex)
     v.blockSamplePos = 0;
     v.blockValid = true;
 
+    if (m_declickEnabled && loopPrevSample != nullptr)
+    {
+        /* Smooth only the seam step into the interpolator buffer after IIR
+         * history has already latched, so ADPCM prediction stays hardware-exact. */
+        const double delta = static_cast<double>(*loopPrevSample) - static_cast<double>(v.blockSamples[0]);
+        if (std::fabs(delta) > 256.0)
+        {
+            static constexpr int kLoopSmoothLen = kAdpcmBlockSamples;
+            static constexpr double kPi = 3.14159265358979323846;
+            for (int i = 0; i < kLoopSmoothLen; ++i)
+            {
+                const double w = 0.5 * (1.0 + std::cos(kPi * static_cast<double>(i + 1) / static_cast<double>(kLoopSmoothLen)));
+                const int32_t s = static_cast<int32_t>(std::lrint(static_cast<double>(v.blockSamples[i]) + delta * w));
+                v.blockSamples[i] = SaturateS16(s);
+            }
+        }
+    }
+
     // Loop end handling happens AFTER the block finishes playing (i.e. once
     // ShiftInNextRawSample has consumed all 28 samples of THIS block); we
     // stash the pending action here and apply it when the block is exhausted.
@@ -1202,6 +1231,8 @@ void SPUCore::ShiftInNextRawSample(SPUVoiceState& v, int voiceIndex)
     {
         // Was the block we just finished flagged Loop End? Apply the
         // pending jump/mute now, before decoding the next block.
+        int16_t prevLoopSample = 0;
+        const int16_t* loopPrevPtr = nullptr;
         if (v.blockValid && v.blockLoopEnd)
         {
             bool wasForceRelease = v.forceReleaseOnBlockEnd;
@@ -1214,8 +1245,13 @@ void SPUCore::ShiftInNextRawSample(SPUVoiceState& v, int voiceIndex)
                 v.envLevel = 0;
                 v.envCounter = 0;
             }
+            else
+            {
+                prevLoopSample = v.blockSamples[kAdpcmBlockSamples - 1];
+                loopPrevPtr = &prevLoopSample;
+            }
         }
-        DecodeAdpcmBlock(v, voiceIndex);
+        DecodeAdpcmBlock(v, voiceIndex, loopPrevPtr);
     }
 
     int16_t newSample = v.blockSamples[v.blockSamplePos++];
@@ -1579,6 +1615,8 @@ void SPUCore::RenderFrames(int16_t* outInterleavedLR, int frameCount, SplitOutpu
             if (v.envLevel == 0)
             {
                 v.lastOutX = 0;
+                v.lastMixL = 0.0;
+                v.lastMixR = 0.0;
                 prevVoiceOutX = 0;
                 if (split && split->voiceMono[vi])
                     split->voiceMono[vi][f] = 0;
@@ -1607,6 +1645,8 @@ void SPUCore::RenderFrames(int16_t* outInterleavedLR, int frameCount, SplitOutpu
 
             const int32_t voiceL = static_cast<int32_t>((static_cast<int64_t>(envScaled) * v.curVolL) >> 15);
             const int32_t voiceR = static_cast<int32_t>((static_cast<int64_t>(envScaled) * v.curVolR) >> 15);
+            v.lastMixL = static_cast<double>(voiceL);
+            v.lastMixR = static_cast<double>(voiceR);
             if (v.masterExempt)
             {
                 exemptL += voiceL;
@@ -1622,6 +1662,14 @@ void SPUCore::RenderFrames(int16_t* outInterleavedLR, int frameCount, SplitOutpu
                 reverbInL += voiceL;
                 reverbInR += voiceR;
             }
+        }
+
+        if (m_stealFadeRem > 0 && !m_muted)
+        {
+            double fadeL = 0.0, fadeR = 0.0;
+            ConsumeStealFade(fadeL, fadeR);
+            mixL += static_cast<int64_t>(std::lrint(fadeL));
+            mixR += static_cast<int64_t>(std::lrint(fadeR));
         }
 
         if (m_muted)
@@ -1673,6 +1721,11 @@ void SPUCore::RenderFrames(int16_t* outInterleavedLR, int frameCount, SplitOutpu
                          SaturateS16(static_cast<int32_t>(reverbInL)),
                          SaturateS16(static_cast<int32_t>(reverbInR)),
                          &reverbOutL, &reverbOutR);
+        if (m_reverbDepthScale != 1.0)
+        {
+            reverbOutL = SaturateS16(static_cast<int32_t>(std::lrint(static_cast<double>(reverbOutL) * m_reverbDepthScale)));
+            reverbOutR = SaturateS16(static_cast<int32_t>(std::lrint(static_cast<double>(reverbOutR) * m_reverbDepthScale)));
+        }
         if (split && split->wetLR)
         {
             split->wetLR[f * 2 + 0] = SaturateS16(reverbOutL);
@@ -1726,11 +1779,12 @@ void SPUCore::RenderFrames(int16_t* outInterleavedLR, int frameCount, SplitOutpu
 bool SPUCore::SetRenderer(RendererMode renderer, ClipMode clipMode)
 {
     if (renderer < RendererMode::Exact || renderer > RendererMode::Reference ||
-        clipMode < ClipMode::None || clipMode > ClipMode::Soft)
+        clipMode < ClipMode::None || clipMode > ClipMode::Limiter)
         return false;
 
     m_renderer = renderer;
     m_clipMode = clipMode;
+    m_limiterGain = 1.0;
     m_nativePhase = 0;
     if (m_splitDecimators)
         m_splitDecimators->Reset(renderer == RendererMode::Reference ? 3 :
@@ -1781,13 +1835,141 @@ double SPUCore::GetEnhancedReverbEnergy() const
     return m_idealReverb ? m_idealReverb->InternalEnergy() : 0.0;
 }
 
+void SPUCore::SetReverbDepthScale(double scale)
+{
+    if (!std::isfinite(scale) || scale < 0.0)
+        scale = 1.0;
+    if (scale > 8.0)
+        scale = 8.0;
+    m_reverbDepthScale = scale;
+}
+
+void SPUCore::SetModernReverbMatch(bool enable)
+{
+    m_modernReverbMatch = enable;
+    if (m_idealReverb)
+        m_idealReverb->SetSmoothUpsample(m_modernReverbMatch || m_declickEnabled);
+}
+
+double SPUCore::EffectiveReverbScale() const
+{
+    double scale = m_reverbDepthScale;
+    if (m_modernReverbMatch && m_renderer == RendererMode::Reference)
+    {
+        /* Calibrated steady-state wet gain match against PSX SPUReverb (measured
+         * at -18 dBFS noise across PsyQ presets 1..9 where ReferenceReverb sits
+         * 14.0..23.8 dB drier than hardware). */
+        static constexpr double kMatchGain[10] = {
+            1.0,  /* Off */
+            5.0,  /* Room    (+14.0 dB) */
+            10.9, /* StudioA (+20.8 dB) */
+            8.2,  /* StudioB (+18.3 dB) */
+            8.0,  /* StudioC (+18.1 dB) */
+            5.3,  /* Hall    (+14.5 dB) */
+            7.1,  /* Space   (+17.1 dB) */
+            5.0,  /* ChaosEcho */
+            5.0,  /* Delay */
+            15.5  /* Pipe    (+23.8 dB) */
+        };
+        const int mode = m_reverbAttr.mode & 0xFF;
+        if (mode >= 0 && mode < 10)
+            scale *= kMatchGain[mode];
+    }
+    return scale;
+}
+
+void SPUCore::TriggerVoiceStealFade(double lastL, double lastR)
+{
+    if (std::fabs(lastL) < 16.0 && std::fabs(lastR) < 16.0)
+        return;
+    const int oversample = (m_renderer == RendererMode::Reference) ? 8 :
+                           (m_renderer == RendererMode::Ideal) ? 4 : 1;
+    const int len = 64 * oversample; /* ~1.45 ms */
+    /* Fold any active fade tail into the new residual so back-to-back steals stay continuous. */
+    if (m_stealFadeRem > 0 && m_stealFadeTotal > 0)
+    {
+        const double curScale = static_cast<double>(m_stealFadeRem) / static_cast<double>(m_stealFadeTotal);
+        m_stealFadeL = m_stealFadeL * curScale + lastL;
+        m_stealFadeR = m_stealFadeR * curScale + lastR;
+    }
+    else
+    {
+        m_stealFadeL = lastL;
+        m_stealFadeR = lastR;
+    }
+    m_stealFadeTotal = len;
+    m_stealFadeRem = len;
+}
+
+void SPUCore::ConsumeStealFade(double& mixL, double& mixR)
+{
+    if (m_stealFadeRem <= 0 || m_stealFadeTotal <= 0)
+        return;
+    --m_stealFadeRem;
+    const double scale = static_cast<double>(m_stealFadeRem) / static_cast<double>(m_stealFadeTotal);
+    mixL += m_stealFadeL * scale;
+    mixR += m_stealFadeR * scale;
+    if (m_stealFadeRem == 0)
+    {
+        m_stealFadeL = 0.0;
+        m_stealFadeR = 0.0;
+    }
+}
+
 double SPUCore::ApplyClip(double value, ClipMode mode)
 {
     if (mode == ClipMode::Psx)
         return std::clamp(value, -32768.0, 32767.0);
     if (mode == ClipMode::Soft)
         return 32767.0 * std::tanh(value / 32767.0);
+    if (mode == ClipMode::Limiter)
+    {
+        static constexpr double kLimThresh = 29193.0;  /* -1.0 dBFS */
+        static constexpr double kLimCeiling = 32440.0; /* -0.09 dBFS */
+        static constexpr double kHeadroom = kLimCeiling - kLimThresh;
+        const double mag = std::fabs(value);
+        if (mag <= kLimThresh)
+            return value;
+        const double mapped = kLimThresh + kHeadroom * std::tanh((mag - kLimThresh) / kHeadroom);
+        return value < 0.0 ? -mapped : mapped;
+    }
     return value;
+}
+
+void SPUCore::ApplyOutputLimiter(double& left, double& right)
+{
+    /* Stereo-linked transparent peak limiter: exact unity gain (0% THD) below
+     * -1.0 dBFS, instant C1 knee above threshold, smooth 60 ms release. */
+    static constexpr double kLimThresh = 29193.0;
+    static constexpr double kLimCeiling = 32440.0;
+    static constexpr double kHeadroom = kLimCeiling - kLimThresh;
+
+    const double peak = std::max(std::fabs(left), std::fabs(right));
+    double targetGain = 1.0;
+    if (peak > kLimThresh)
+    {
+        const double mapped = kLimThresh + kHeadroom * std::tanh((peak - kLimThresh) / kHeadroom);
+        targetGain = mapped / peak;
+    }
+
+    if (targetGain < m_limiterGain)
+    {
+        m_limiterGain = targetGain;
+    }
+    else if (m_limiterGain < targetGain)
+    {
+        const double rate = static_cast<double>(GetNativeSampleRate());
+        const double releaseCoeff = 1.0 / (0.060 * rate);
+        m_limiterGain += (targetGain - m_limiterGain) * releaseCoeff;
+        if (targetGain == 1.0 && (1.0 - m_limiterGain) < 1.0e-6)
+            m_limiterGain = 1.0;
+    }
+
+    if (m_limiterGain < 1.0)
+    {
+        left *= m_limiterGain;
+        right *= m_limiterGain;
+    }
 }
 
 void SPUCore::BeginHighRateLogicalFrame()
@@ -1914,6 +2096,8 @@ void SPUCore::RenderHighRateSubframe(double* left, double* right)
         const double envScaled = raw * (static_cast<double>(v.envLevel) / 32768.0);
         const double voiceL = envScaled * (static_cast<double>(v.curVolL) / 32768.0);
         const double voiceR = envScaled * (static_cast<double>(v.curVolR) / 32768.0);
+        v.lastMixL = voiceL;
+        v.lastMixR = voiceR;
         if (v.masterExempt)
         {
             exemptL += voiceL;
@@ -1930,6 +2114,9 @@ void SPUCore::RenderHighRateSubframe(double* left, double* right)
             reverbInR += voiceR;
         }
     }
+
+    if (m_stealFadeRem > 0 && !m_muted)
+        ConsumeStealFade(mixL, mixR);
 
     if (m_muted)
     {
@@ -1969,6 +2156,12 @@ void SPUCore::RenderHighRateSubframe(double* left, double* right)
         m_referenceReverb->Process(reverbInL, reverbInR, &wetL, &wetR);
     else if (m_idealReverb)
         m_idealReverb->Process(reverbInL, reverbInR, &wetL, &wetR);
+    const double revScale = EffectiveReverbScale();
+    if (revScale != 1.0)
+    {
+        wetL *= revScale;
+        wetR *= revScale;
+    }
     mixL += wetL;
     mixR += wetR;
 
@@ -1979,8 +2172,17 @@ void SPUCore::RenderHighRateSubframe(double* left, double* right)
     }
     mixL = mixL * (static_cast<double>(m_curMasterVolL) / 32768.0) + exemptL;
     mixR = mixR * (static_cast<double>(m_curMasterVolR) / 32768.0) + exemptR;
-    *left = ApplyClip(mixL, m_clipMode);
-    *right = ApplyClip(mixR, m_clipMode);
+    if (m_clipMode == ClipMode::Limiter)
+    {
+        ApplyOutputLimiter(mixL, mixR);
+        *left = mixL;
+        *right = mixR;
+    }
+    else
+    {
+        *left = ApplyClip(mixL, m_clipMode);
+        *right = ApplyClip(mixR, m_clipMode);
+    }
 }
 
 void SPUCore::RenderFramesDouble(double* outInterleavedLR, int frameCount)
@@ -2036,6 +2238,8 @@ void SPUCore::RenderFramesDouble(double* outInterleavedLR, int frameCount)
                 const uint64_t step = ReferenceResampler::PitchToStep(step32);
                 if (v.envLevel == 0)
                 {
+                    v.lastMixL = 0.0;
+                    v.lastMixR = 0.0;
                     reference.resampler.Advance(step * oversample);
                     continue;
                 }
@@ -2059,6 +2263,8 @@ void SPUCore::RenderFramesDouble(double* outInterleavedLR, int frameCount)
             {
                 if (v.envLevel == 0)
                 {
+                    v.lastMixL = 0.0;
+                    v.lastMixR = 0.0;
                     if (step32 != 0u)
                     {
                         v.pitchCounter += step32;
@@ -2098,6 +2304,8 @@ void SPUCore::RenderFramesDouble(double* outInterleavedLR, int frameCount)
             const double envGain = static_cast<double>(v.envLevel) * (1.0 / 32768.0);
             const double gainL = envGain * (static_cast<double>(v.curVolL) * (1.0 / 32768.0));
             const double gainR = envGain * (static_cast<double>(v.curVolR) * (1.0 / 32768.0));
+            v.lastMixL = voiceRaw[oversample - 1u] * gainL;
+            v.lastMixR = voiceRaw[oversample - 1u] * gainR;
             double* dstL = v.masterExempt ? exemptL : mixL;
             double* dstR = v.masterExempt ? exemptR : mixR;
 
@@ -2127,6 +2335,7 @@ void SPUCore::RenderFramesDouble(double* outInterleavedLR, int frameCount)
         const double masterGainR = static_cast<double>(m_curMasterVolR) * (1.0 / 32768.0);
         const double cdScaleL = m_xaMasterGain * static_cast<double>(m_cdVolL) * (1.0 / 32768.0);
         const double cdScaleR = m_xaMasterGain * static_cast<double>(m_cdVolR) * (1.0 / 32768.0);
+        const double revScale = EffectiveReverbScale();
 
         for (uint32_t s = 0; s < oversample; ++s)
         {
@@ -2134,6 +2343,8 @@ void SPUCore::RenderFramesDouble(double* outInterleavedLR, int frameCount)
             double mR = mixR[s];
             double rL = reverbInL[s];
             double rR = reverbInR[s];
+            if (m_stealFadeRem > 0 && !m_muted)
+                ConsumeStealFade(mL, mR);
 
             if (m_cdEnable)
             {
@@ -2166,6 +2377,11 @@ void SPUCore::RenderFramesDouble(double* outInterleavedLR, int frameCount)
                 m_referenceReverb->Process(rL, rR, &wetL, &wetR);
             else if (m_idealReverb)
                 m_idealReverb->Process(rL, rR, &wetL, &wetR);
+            if (revScale != 1.0)
+            {
+                wetL *= revScale;
+                wetR *= revScale;
+            }
             mL += wetL;
             mR += wetR;
 
@@ -2176,8 +2392,17 @@ void SPUCore::RenderFramesDouble(double* outInterleavedLR, int frameCount)
             }
             mL = mL * masterGainL + exemptL[s];
             mR = mR * masterGainR + exemptR[s];
-            outInterleavedLR[(f + static_cast<int>(s)) * 2 + 0] = ApplyClip(mL, m_clipMode);
-            outInterleavedLR[(f + static_cast<int>(s)) * 2 + 1] = ApplyClip(mR, m_clipMode);
+            if (m_clipMode == ClipMode::Limiter)
+            {
+                ApplyOutputLimiter(mL, mR);
+                outInterleavedLR[(f + static_cast<int>(s)) * 2 + 0] = mL;
+                outInterleavedLR[(f + static_cast<int>(s)) * 2 + 1] = mR;
+            }
+            else
+            {
+                outInterleavedLR[(f + static_cast<int>(s)) * 2 + 0] = ApplyClip(mL, m_clipMode);
+                outInterleavedLR[(f + static_cast<int>(s)) * 2 + 1] = ApplyClip(mR, m_clipMode);
+            }
         }
 
         f += static_cast<int>(oversample);
@@ -2342,6 +2567,8 @@ void SPUCore::RenderFramesSplitFloat(int frameCount44100, SplitOutputFloat* spli
             {
                 if (v.envLevel == 0)
                 {
+                    v.lastMixL = 0.0;
+                    v.lastMixR = 0.0;
                     if (step32 != 0u)
                     {
                         v.pitchCounter += step32;
@@ -2462,6 +2689,12 @@ void SPUCore::RenderFramesSplitFloat(int frameCount44100, SplitOutputFloat* spli
                 m_referenceReverb->Process(rL, rR, &wetL, &wetR);
             else if (m_idealReverb)
                 m_idealReverb->Process(rL, rR, &wetL, &wetR);
+            const double splitRevScale = EffectiveReverbScale();
+            if (splitRevScale != 1.0)
+            {
+                wetL *= splitRevScale;
+                wetR *= splitRevScale;
+            }
             wetBlockL[s] = wetL;
             wetBlockR[s] = wetR;
         }

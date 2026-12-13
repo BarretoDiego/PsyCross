@@ -110,6 +110,8 @@ public:
 
     void SetMasterEnable(bool enabled) { m_masterEnable = enabled; }
     bool GetMasterEnable() const { return m_masterEnable; }
+    void SetSmoothUpsample(bool enabled) { m_smoothUpsample = enabled; }
+    bool GetSmoothUpsample() const { return m_smoothUpsample; }
 
     void Process(double inputLeft, double inputRight, double* outputLeft, double* outputRight);
     StereoFrame Process(double inputLeft, double inputRight);
@@ -135,7 +137,9 @@ private:
     uint32_t m_oversampleFactor = 4;
     uint32_t m_internalPhase = 0;
     double m_inputAccumulator[2]{};
+    StereoFrame m_prevLogicalOutput{};
     StereoFrame m_lastLogicalOutput{};
+    bool m_smoothUpsample = false;
 
     uint16_t m_mBaseRaw = 0;
     uint32_t m_baseAddress = 0;

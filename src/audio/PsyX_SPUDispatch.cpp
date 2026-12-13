@@ -61,6 +61,7 @@ void PsyX_SPUSoftware_ConfigureOutput(int, int, int, int);
 int PsyX_SPUSoftware_ConfigureRenderer(int, int, int, int);
 void PsyX_SPUSoftware_ConfigureSpatial(int, int);
 void PsyX_SPUSoftware_ConfigureSpatialTuning(float, float);
+void PsyX_SPUSoftware_ConfigureEnhancements(int, int);
 void PsyX_SPUSoftware_SetKeyOnMasterExempt(int);
 int PsyX_SPUSoftware_PushXaFrames(const short*, u_int, int, int);
 void PsyX_SPUSoftware_ResetXa();
@@ -109,12 +110,17 @@ void PsyX_SPUAL_ConfigureSpatialTuning(float lfeGain, float reverbFront)
 	PsyX_SPUSoftware_ConfigureSpatialTuning(lfeGain, reverbFront);
 }
 
+void PsyX_SPUAL_ConfigureEnhancements(int declick, int modernReverbMatch)
+{
+	PsyX_SPUSoftware_ConfigureEnhancements(declick, modernReverbMatch);
+}
+
 int PsyX_SPUAL_ConfigureRenderer(
 	int renderer, int idealClip, int referenceClip, int referenceDither)
 {
 	if (g_initialized || renderer < 0 || renderer > 3 ||
-		idealClip < 0 || idealClip > 2 ||
-		referenceClip < 0 || referenceClip > 2 ||
+		idealClip < 0 || idealClip > 3 ||
+		referenceClip < 0 || referenceClip > 3 ||
 		referenceDither < 0 || referenceDither > 1)
 		return 0;
 

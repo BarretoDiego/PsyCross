@@ -177,6 +177,54 @@ float g_prevMasterR = 0.0f;
 /* Optional spatial tuning (atomic so config/console updates are lock-free). */
 std::atomic<float> g_lfeGain{0.5f};
 std::atomic<float> g_reverbFront{0.25f};
+std::atomic<int>   g_spatialLimiter{0};
+std::atomic<int>   g_spatialDither{0};
+double             g_spatialLimGain = 1.0;
+uint64_t           g_spatialDitherState = 0xD1B54A32D192ED03ull;
+
+static inline float SpatialTpdf(void)
+{
+    auto next = []() -> uint32_t {
+        uint64_t& s = g_spatialDitherState;
+        s ^= s >> 12;
+        s ^= s << 25;
+        s ^= s >> 27;
+        return (uint32_t)((s * 2685821657736338717ull) >> 32);
+    };
+    return (float)(((double)next() - (double)next()) * (1.0 / 4294967296.0));
+}
+
+static inline float SpatialStepLimiter(float peak)
+{
+    static constexpr double kLimThresh = 29193.0;
+    static constexpr double kLimCeiling = 32440.0;
+    static constexpr double kHeadroom = kLimCeiling - kLimThresh;
+    static constexpr double kRelease = 1.0 / (0.060 * (double)kRate);
+    double target = 1.0;
+    if ((double)peak > kLimThresh)
+    {
+        const double mapped = kLimThresh + kHeadroom * tanh(((double)peak - kLimThresh) / kHeadroom);
+        target = mapped / (double)peak;
+    }
+    if (target < g_spatialLimGain)
+        g_spatialLimGain = target;
+    else if (g_spatialLimGain < target)
+    {
+        g_spatialLimGain += (target - g_spatialLimGain) * kRelease;
+        if (target == 1.0 && (1.0 - g_spatialLimGain) < 1.0e-6)
+            g_spatialLimGain = 1.0;
+    }
+    return (float)g_spatialLimGain;
+}
+
+static inline int16_t SpatialQuantizeS16(float v, bool dither)
+{
+    if (dither)
+        v += SpatialTpdf();
+    if (v > 32767.0f)  v = 32767.0f;
+    if (v < -32768.0f) v = -32768.0f;
+    return (int16_t)lrintf(v);
+}
 
 /* 2nd-order Butterworth low-pass (fc = 80 Hz @ 44100 Hz, Q = 1/sqrt(2)) in
  * double-precision transposed direct form II for 5.1/7.1 LFE bass fill. */
@@ -224,6 +272,7 @@ void ResetMixHistory()
     memset(g_prevVoiceBusGain, 0, sizeof(g_prevVoiceBusGain));
     g_prevMasterL = 0.0f;
     g_prevMasterR = 0.0f;
+    g_spatialLimGain = 1.0;
     g_lfeFilter.Init();
 }
 
@@ -492,18 +541,27 @@ void AddToSpeakerRamped(const float* interleaved, int frames, int stride, int of
 
 void MixDirect(void)
 {
-    const int ch  = g_directChannels;
-    int16_t*  dst = g_directScratch.data();
+    const int ch       = g_directChannels;
+    int16_t*  dst      = g_directScratch.data();
+    const bool limiter = g_spatialLimiter.load(std::memory_order_relaxed) != 0;
+    const bool dither  = g_spatialDither.load(std::memory_order_relaxed) != 0;
 
     for (int i = 0; i < kBlockFrames; ++i)
     {
-        for (int k = 0; k < ch; ++k)
+        float gain = 1.0f;
+        if (limiter)
         {
-            float v = g_spkAccum[k][i];
-            if (v > 32767.0f)  v = 32767.0f;
-            if (v < -32768.0f) v = -32768.0f;
-            dst[i * ch + k] = (int16_t)v;
+            /* Link limiter across all speaker channels so surround direction never shifts on peaks. */
+            float peak = 0.0f;
+            for (int k = 0; k < ch; ++k)
+            {
+                const float a = fabsf(g_spkAccum[k][i]);
+                if (a > peak) peak = a;
+            }
+            gain = SpatialStepLimiter(peak);
         }
+        for (int k = 0; k < ch; ++k)
+            dst[i * ch + k] = SpatialQuantizeS16(g_spkAccum[k][i] * gain, dither);
     }
 }
 
@@ -662,17 +720,23 @@ void RenderBlock(void)
         g_prevMasterR = masterR;
     }
 
-    for (int b = 0; b < kTotalBuses; ++b)
+    const bool limiter = g_spatialLimiter.load(std::memory_order_relaxed) != 0;
+    const bool dither  = g_spatialDither.load(std::memory_order_relaxed) != 0;
+    for (int i = 0; i < kBlockFrames; ++i)
     {
-        const float* srcBuf = g_busAccum[b].data();
-        int16_t* dst = g_bus[b].scratch.data();
-        for (int i = 0; i < kBlockFrames; ++i)
+        float gain = 1.0f;
+        if (limiter)
         {
-            float s = srcBuf[i];
-            if (s > 32767.0f) s = 32767.0f;
-            if (s < -32768.0f) s = -32768.0f;
-            dst[i] = (int16_t)s;
+            float peak = 0.0f;
+            for (int b = 0; b < kTotalBuses; ++b)
+            {
+                const float a = fabsf(g_busAccum[b][i]);
+                if (a > peak) peak = a;
+            }
+            gain = SpatialStepLimiter(peak);
         }
+        for (int b = 0; b < kTotalBuses; ++b)
+            g_bus[b].scratch[i] = SpatialQuantizeS16(g_busAccum[b][i] * gain, dither);
     }
 }
 
@@ -1035,4 +1099,10 @@ void PsyX_SPUSpatial_SetTuning(float lfeGain, float reverbFront)
     if (reverbFront > 1.0f) reverbFront = 1.0f;
     g_lfeGain.store(lfeGain, std::memory_order_relaxed);
     g_reverbFront.store(reverbFront, std::memory_order_relaxed);
+}
+
+void PsyX_SPUSpatial_SetOutputProcessing(int enableLimiter, int enableDither)
+{
+    g_spatialLimiter.store(enableLimiter ? 1 : 0, std::memory_order_relaxed);
+    g_spatialDither.store(enableDither ? 1 : 0, std::memory_order_relaxed);
 }

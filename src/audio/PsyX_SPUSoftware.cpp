@@ -500,11 +500,21 @@ PSX_API_EXPORT void PsyX_SPUAL_ConfigureSpatialTuning(float lfeGain, float rever
     PsyX_SPUSpatial_SetTuning(lfeGain, reverbFront);
 }
 
+PSX_API_EXPORT void PsyX_SPUAL_ConfigureEnhancements(int declick, int modernReverbMatch)
+{
+    if (g_spuMutex)
+        SDL_LockMutex(g_spuMutex);
+    g_spu().SetDeclickEnabled(declick != 0);
+    g_spu().SetModernReverbMatch(modernReverbMatch != 0);
+    if (g_spuMutex)
+        SDL_UnlockMutex(g_spuMutex);
+}
+
 PSX_API_EXPORT int PsyX_SPUAL_ConfigureRenderer(
     int renderer, int idealClip, int referenceClip, int referenceDither)
 {
-    if (renderer < 0 || renderer > 2 || idealClip < 0 || idealClip > 2 ||
-        referenceClip < 0 || referenceClip > 2 ||
+    if (renderer < 0 || renderer > 2 || idealClip < 0 || idealClip > 3 ||
+        referenceClip < 0 || referenceClip > 3 ||
         referenceDither < 0 || referenceDither > 1)
     {
         g_rendererConfigValid = false;
@@ -521,6 +531,9 @@ PSX_API_EXPORT int PsyX_SPUAL_ConfigureRenderer(
         renderer == 1 ? idealClip : renderer == 2 ? referenceClip : 1);
     g_dither = referenceDither ? PSYX_AUDIO_DITHER_TPDF : PSYX_AUDIO_DITHER_NONE;
     g_spu().SetRenderer(g_renderer, g_clipMode);
+    PsyX_SPUSpatial_SetOutputProcessing(
+        g_clipMode == PsyX::ClipMode::Limiter ? 1 : 0,
+        referenceDither ? 1 : 0);
     return 1;
 }
 
@@ -1084,8 +1097,23 @@ void PsyX_SPUAL_GetReverbModeParam(SpuReverbAttr* attr)
     SDL_UnlockMutex(g_spuMutex);
 }
 
-void PsyX_SPUAL_SetReverbDepthScale(float) {}
-float PsyX_SPUAL_GetReverbDepthScale(void) { return 1.0f; }
+void PsyX_SPUAL_SetReverbDepthScale(float scale)
+{
+    if (g_spuMutex)
+        SDL_LockMutex(g_spuMutex);
+    g_spu().SetReverbDepthScale(static_cast<double>(scale));
+    if (g_spuMutex)
+        SDL_UnlockMutex(g_spuMutex);
+}
+float PsyX_SPUAL_GetReverbDepthScale(void)
+{
+    if (g_spuMutex)
+        SDL_LockMutex(g_spuMutex);
+    const float result = static_cast<float>(g_spu().GetReverbDepthScale());
+    if (g_spuMutex)
+        SDL_UnlockMutex(g_spuMutex);
+    return result;
+}
 
 int PsyX_SPUAL_ClearReverbWorkArea(void)
 {

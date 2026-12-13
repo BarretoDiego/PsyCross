@@ -51,5 +51,6 @@ void PsyX_SPUSpatial_SetXaPump(void (*pump)(void* user, int frames), void* user)
  *   lfeGain     - 80 Hz Butterworth subwoofer send on 5.1/7.1 layouts (default 0.5; 0 = off).
  *   reverbFront - constant-power diffuse front/side reverb blend (default 0.25; 0 = rear-only). */
 void PsyX_SPUSpatial_SetTuning(float lfeGain, float reverbFront);
+void PsyX_SPUSpatial_SetOutputProcessing(int enableLimiter, int enableDither);
 
 #endif

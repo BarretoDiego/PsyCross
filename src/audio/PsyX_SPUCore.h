@@ -120,7 +120,8 @@ enum class ClipMode : int
 {
     None = 0,
     Psx,
-    Soft
+    Soft,
+    Limiter
 };
 
 // ---------------------------------------------------------------------------
@@ -208,6 +209,11 @@ struct SPUVoiceState
     // pitch-modulation (PMON) factor - see StepVoiceOneSample(). Also
     // exposed for tests/tools via GetVoiceLastOutputX().
     int32_t  lastOutX;
+
+    // Last rendered pre-master L/R contribution (used for optional voice-steal
+    // de-click fade when Key On interrupts an audible voice).
+    double   lastMixL;
+    double   lastMixR;
 };
 
 // ---------------------------------------------------------------------------
@@ -458,6 +464,12 @@ public:
     bool SetRenderer(RendererMode renderer, ClipMode clipMode = ClipMode::None);
     RendererMode GetRenderer() const { return m_renderer; }
     ClipMode GetClipMode() const { return m_clipMode; }
+    void SetDeclickEnabled(bool enable) { m_declickEnabled = enable; }
+    bool GetDeclickEnabled() const { return m_declickEnabled; }
+    void SetReverbDepthScale(double scale);
+    double GetReverbDepthScale() const { return m_reverbDepthScale; }
+    void SetModernReverbMatch(bool enable);
+    bool GetModernReverbMatch() const { return m_modernReverbMatch; }
     uint32_t GetNativeSampleRate() const;
     void RenderFramesDouble(double* outInterleavedLR, int frameCount);
     uint64_t GetReferenceSincProcessCount() const { return m_referenceSincProcessCount; }
@@ -589,6 +601,14 @@ private:
     std::unique_ptr<SplitDecimatorState> m_splitDecimators;
     RendererMode m_renderer = RendererMode::Exact;
     ClipMode m_clipMode = ClipMode::None;
+    bool m_declickEnabled = false;
+    bool m_modernReverbMatch = false;
+    double m_reverbDepthScale = 1.0;
+    double m_limiterGain = 1.0;
+    double m_stealFadeL = 0.0;
+    double m_stealFadeR = 0.0;
+    int m_stealFadeRem = 0;
+    int m_stealFadeTotal = 0;
     uint32_t m_nativePhase = 0;
     uint64_t m_referenceSincProcessCount = 0;
     int32_t m_highRateVoiceSteps[kNumVoices]{};
@@ -604,7 +624,7 @@ private:
     void KeyOnVoice(SPUVoiceState& v, int voiceIndex);
     void KeyOffVoice(SPUVoiceState& v);
 
-    void DecodeAdpcmBlock(SPUVoiceState& v, int voiceIndex = -1);
+    void DecodeAdpcmBlock(SPUVoiceState& v, int voiceIndex = -1, const int16_t* loopPrevSample = nullptr);
     void ShiftInNextRawSample(SPUVoiceState& v, int voiceIndex = -1);
     // Advances pitch/decoder by 1 tick and returns the interpolated raw
     // sample. voiceIndex/prevVoiceOutX are needed only for the PMON pitch-
@@ -617,6 +637,10 @@ private:
     void BeginHighRateLogicalFrame();
     void RenderHighRateSubframe(double* left, double* right);
     static double ApplyClip(double value, ClipMode mode);
+    void ApplyOutputLimiter(double& left, double& right);
+    double EffectiveReverbScale() const;
+    void TriggerVoiceStealFade(double lastL, double lastR);
+    void ConsumeStealFade(double& mixL, double& mixR);
     void StepAdsr(SPUVoiceState& v);
 
     // Steps a per-voice or master Left/Right Sweep volume envelope by one

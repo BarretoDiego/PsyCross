@@ -429,6 +429,31 @@ typedef struct
 	float height;    /* metres from the feet up */
 } PsyXVolFogBody;
 #define PSYX_VOLFOG_MAX_BODIES 16
+/* PC port: modern screen-space post passes (PsyX_modernpost.inc). */
+extern int   g_PsyX_Ssao;
+extern float g_PsyX_SsaoStrength;
+extern float g_PsyX_SsaoRadius;      /* metres */
+extern int   g_PsyX_Bloom;
+extern float g_PsyX_BloomStrength;
+extern float g_PsyX_BloomThreshold;
+extern void  PsyX_ModernPost_AO(int worldValid);
+extern void  PsyX_ModernPost_Bloom(int worldValid);
+/* PC port: half-float world chain and output dither (PsyX_modernpost.inc). */
+extern int   g_PsyX_PostHdr;
+extern int   g_PsyX_PostDither;
+extern void  PsyX_ModernPost_Grade(int worldValid);
+/* PC port: antialiasing (PsyX_aa.inc, GR_DrawModernMesh). */
+extern int   g_PsyX_AlphaToCoverage;
+extern int   g_PsyX_PostAA;
+extern void  PsyX_PostAA(int worldValid);
+/* PC port: contact shadows and screen-space bounce light (PsyX_lighting.inc). */
+extern int   g_PsyX_ContactShadows;
+extern float g_PsyX_ContactShadowStrength;
+extern float g_PsyX_ContactShadowLength;  /* metres */
+extern int   g_PsyX_Ssgi;
+extern float g_PsyX_SsgiStrength;
+extern int   g_PsyX_LightTimer;           /* 1 = log the passes' GPU time */
+extern void  PsyX_Lighting_Apply(int worldValid, const float* upView);
 extern int   g_PsyX_VolFog;         /* 1 = wanted (config vol_fog) */
 extern float g_PsyX_VolFogDensity;  /* scale on the fog's thickness (config vol_fog_density) */
 extern int   g_PsyX_VolFogTakeover; /* 1 = the game asks the fog to stand in for its own distance fog */

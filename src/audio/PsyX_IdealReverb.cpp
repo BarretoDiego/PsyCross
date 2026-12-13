@@ -49,6 +49,7 @@ bool Reverb::SetInternalSampleRate(uint32_t sampleRate)
     m_internalPhase = 0;
     m_inputAccumulator[0] = 0.0;
     m_inputAccumulator[1] = 0.0;
+    m_prevLogicalOutput = {};
     m_lastLogicalOutput = {};
     return true;
 }
@@ -66,6 +67,7 @@ void Reverb::Reset()
     m_internalPhase = 0;
     m_inputAccumulator[0] = 0.0;
     m_inputAccumulator[1] = 0.0;
+    m_prevLogicalOutput = {};
     m_lastLogicalOutput = {};
     std::memset(m_downsampleBuffer, 0, sizeof(m_downsampleBuffer));
     std::memset(m_upsampleBuffer, 0, sizeof(m_upsampleBuffer));
@@ -84,6 +86,7 @@ void Reverb::ClearDelayState()
     m_internalPhase = 0;
     m_inputAccumulator[0] = 0.0;
     m_inputAccumulator[1] = 0.0;
+    m_prevLogicalOutput = {};
     m_lastLogicalOutput = {};
     std::memset(m_downsampleBuffer, 0, sizeof(m_downsampleBuffer));
     std::memset(m_upsampleBuffer, 0, sizeof(m_upsampleBuffer));
@@ -185,6 +188,7 @@ void Reverb::Process(double inputLeft, double inputRight,
     if (m_internalPhase == m_oversampleFactor)
     {
         const double scale = 1.0 / static_cast<double>(m_oversampleFactor);
+        m_prevLogicalOutput = m_lastLogicalOutput;
         m_lastLogicalOutput = ProcessLogical44100(
             m_inputAccumulator[0] * scale, m_inputAccumulator[1] * scale);
         m_inputAccumulator[0] = 0.0;
@@ -192,10 +196,21 @@ void Reverb::Process(double inputLeft, double inputRight,
         m_internalPhase = 0;
     }
 
+    double outL = m_lastLogicalOutput.left;
+    double outR = m_lastLogicalOutput.right;
+    if (m_smoothUpsample && m_oversampleFactor > 1u)
+    {
+        /* Continuous linear ramp 0 -> 1/N -> ... -> (N-1)/N across subframes
+         * eliminates 4x/8x ZOH ultrasonic images without step discontinuities. */
+        const double frac = static_cast<double>(m_internalPhase) / static_cast<double>(m_oversampleFactor);
+        outL = m_prevLogicalOutput.left + (m_lastLogicalOutput.left - m_prevLogicalOutput.left) * frac;
+        outR = m_prevLogicalOutput.right + (m_lastLogicalOutput.right - m_prevLogicalOutput.right) * frac;
+    }
+
     if (outputLeft)
-        *outputLeft = m_lastLogicalOutput.left;
+        *outputLeft = outL;
     if (outputRight)
-        *outputRight = m_lastLogicalOutput.right;
+        *outputRight = outR;
 }
 
 StereoFrame Reverb::Process(double inputLeft, double inputRight)
