@@ -1340,6 +1340,16 @@ int GR_SetInternalResolution(int w, int h)
 	 * single-sample target and the existing "MSAA off in borderless" notice. */
 	s_internalSamples = (g_cfg_msaaSamples > 0 && !g_grIsGLES) ? g_cfg_msaaSamples : 0;
 
+	/* Apple's GL caps multisample storage at 4: asking for more leaves the
+	 * renderbuffer empty and the whole target incomplete. */
+	if (s_internalSamples > 0)
+	{
+		GLint maxSamples = 0;
+		glGetIntegerv(GL_MAX_SAMPLES, &maxSamples);
+		if (maxSamples > 0 && s_internalSamples > maxSamples)
+			s_internalSamples = maxSamples;
+	}
+
 	if (s_internalSamples > 0)
 	{
 		glGenRenderbuffers(1, &s_internalColorRbo);
@@ -2272,6 +2282,8 @@ typedef struct
 	GLint fbStpLoc;
 	GLint texOffsetLoc;
 	GLint hiresHalfLoc;
+	GLint a2cLoc;
+	GLint cutEdgeLoc;
 	GLint pbrLoc;
 	GLint pbrDepthLoc;
 	GLint fogColorLoc;
@@ -2337,6 +2349,7 @@ GLint u_projectionLoc;
 GLint u_projection3DLoc;
 GLint u_bilinearFilterLoc;
 GLint u_anisoTapsLoc;
+GLint u_cutEdgeLoc = -1;
 GLint u_ditherForceLoc;
 GLint u_ditherScaleLoc;
 GLint u_ditherBiasLoc;
@@ -2807,6 +2820,11 @@ int g_PsxFogToBlack = 0;
 	 * identifier"), which is what garbled characters -- the whole program was
 	 * dead, not just the filtering. */\
 	"	uniform float u_anisoTaps; // >1 = anisotropic tap budget\n"\
+	/* u_cutEdge: opaque-coverage fraction a 3D cutout needs to draw (alpha_to_coverage).
+	 * At 0 any opaque tap keeps the fragment, so a magnified leaf or awning fringe
+	 * grew into whole-texel blocks; at 0.5 the edge follows the bilinear blend of
+	 * the mask, a smooth line through the texel corners. */\
+	"	uniform float u_cutEdge;\n"\
 	/* Texture coverage of the last filtered sample: opaque tap weight over total
 	 * tap weight. main() uses it to fade the EDGE of an additive/subtractive
 	 * sprite, where a partly covered fragment should add proportionally less
@@ -2850,11 +2868,38 @@ int g_PsxFogToBlack = 0;
 	"		c += TapWeighted(p + vec2(1.0, 1.0), f.x * f.y, cov);\n"\
 	"		return c;\n"\
 	"	}\n"\
+	/* The cutout's shape where the bilinear taps disagree: the opacity of the
+	 * 4x4 texels around P through Catmull-Rom weights. A bilinear 0.5 contour
+	 * still climbs a diagonal one texel at a time, which a magnified awning
+	 * fringe shows as steps; this one runs through them as a smooth line, and
+	 * being interpolating it keeps a single opaque texel. */\
+	"	vec4 CutWeights(float t) {\n"\
+	"		return vec4(t * (-0.5 + t * (1.0 - 0.5 * t)), 1.0 + t * t * (-2.5 + 1.5 * t),\n"\
+	"		            t * (0.5 + t * (2.0 - 1.5 * t)), t * t * (-0.5 + 0.5 * t));\n"\
+	"	}\n"\
+	"	float CutShape(vec2 P) {\n"\
+	"		vec2 tapP = P - 0.5;\n"\
+	"		vec2 p = floor(tapP);\n"\
+	"		vec4 wx = CutWeights(tapP.x - p.x), wy = CutWeights(tapP.y - p.y);\n"\
+	"		float shape = 0.0;\n"\
+	"		for (int j = 0; j < 4; j++) {\n"\
+	"			float row = 0.0;\n"\
+	"			for (int i = 0; i < 4; i++) {\n"\
+	"				vec2 idx = p + vec2(float(i) - 1.0, float(j) - 1.0);\n"\
+	"				if (v_uvlim.z > 0.0 || v_uvlim.w > 0.0) idx = clamp(idx, v_uvlim.xy, v_uvlim.zw);\n"\
+	"				vec2 rg = samplePSX(idx);\n"\
+	"				row += (rg.x + rg.y > 0.0) ? wx[i] : 0.0;\n"\
+	"			}\n"\
+	"			shape += row * wy[j];\n"\
+	"		}\n"\
+	"		return shape;\n"\
+	"	}\n"\
 	"	vec4 BilinearTextureSample(vec2 P) {\n"\
 	"		float cov = 0.0;\n"\
 	"		g_tapWt = 0.0;\n"\
 	"		vec4 c = BilinearCov(P, cov);\n"\
 	"		if (cov <= 0.0) { discard; }\n"\
+	"		if (v_geom3d > 0.5 && u_cutEdge > 0.0 && cov < g_tapWt && CutShape(P) <= u_cutEdge) { discard; }\n"\
 	"		g_tapCov = cov;\n"\
 	"		return c / cov;\n"\
 	"	}\n"\
@@ -2898,7 +2943,7 @@ int g_PsxFogToBlack = 0;
 	"			float t = (float(i) + 0.5) / taps - 0.5;\n"\
 	"			acc += BilinearCov(P + major * t, cov);\n"\
 	"		}\n"\
-	"		if (cov <= 0.0) { discard; }\n"\
+	"		if (cov <= (v_geom3d > 0.5 ? u_cutEdge * g_tapWt : 0.0)) { discard; }\n"\
 	"		g_tapCov = cov;\n"\
 	"		return acc / cov;\n"\
 	"	}\n"\
@@ -3784,6 +3829,7 @@ const char* gte_shader_32_rgba =
 	"	uniform vec2 texelSize;\n"\
 	"	uniform vec2 u_texOffset;\n"\
 	"	uniform vec2 u_hiresHalf;\n"\
+	"	uniform int u_a2c;\n"\
 	"	uniform int u_fbScreen;\n"\
 	"	uniform int u_fbStp;\n"\
 	"	uniform vec2 u_fbOrigin;\n"\
@@ -3896,7 +3942,22 @@ const char* gte_shader_32_rgba =
 	 * discard they'd render solid). 0.5 cutoff keeps authored soft-alpha
 	 * edges blending on semi-transparent prims while opaque cutouts
 	 * (foliage/UI) stay clean. */
-	"		if (fragColor.a < 0.5) discard;\n"\
+	/* u_a2c (GR_DrawModernMesh, MASK cutouts of the replacement meshes): the
+	 * mip chain averages a thin cutout's alpha under the 0.5 line, so distant
+	 * leaves and railings thinned away; a quarter more alpha per mip level
+	 * keeps their coverage. 2 = the target is multisampled and alpha-to-
+	 * coverage is on: the edge is sharpened to about a pixel wide, so its
+	 * samples draw an antialiased contour instead of whole-pixel steps. */
+	"		if (u_a2c > 0) {\n"\
+	"			vec2 a2cT = uvFlat * texelSize * vec2(textureSize(s_texture, 0));\n"\
+	"			vec2 a2cDx = dFdx(a2cT), a2cDy = dFdy(a2cT);\n"\
+	"			float a2cLod = 0.5 * log2(max(max(dot(a2cDx, a2cDx), dot(a2cDy, a2cDy)), 1e-8));\n"\
+	"			fragColor.a *= 1.0 + max(a2cLod, 0.0) * 0.25;\n"\
+	"			if (u_a2c > 1) fragColor.a = (fragColor.a - 0.5) / max(fwidth(fragColor.a), 1e-4) + 0.5;\n"\
+	"			else if (fragColor.a < 0.5) discard;\n"\
+	"			fragColor.a = clamp(fragColor.a, 0.0, 1.0);\n"\
+	"			if (fragColor.a <= 0.0) discard;\n"\
+	"		} else if (fragColor.a < 0.5) discard;\n"\
 	/* Per-prim alpha fade (v_color.a, default 1.0 -- see
 	 * PsyX_SetNextPrimAlpha). BM_AVERAGE is genuine SRC_ALPHA blending on
 	 * PC, so scaling the surviving texels' alpha is a true transparency
@@ -4367,6 +4428,13 @@ static void UC_1f(GLint loc, float x)
 		glUniform1f(loc, x);
 }
 
+/* Additive and subtractive prims keep any-tap coverage: their edge already
+ * fades with it (g_tapCov), and a cut there would harden the glow. */
+static float GR_CutEdge(void)
+{
+	return (g_PsyX_AlphaToCoverage && !g_PsxFogToBlack) ? 0.5f : 0.0f;
+}
+
 static void UC_2f(GLint loc, float x, float y)
 {
 	const float v[2] = { x, y };
@@ -4415,6 +4483,8 @@ static void GR_InitialisePSXShader(GTEShader* sh, ShaderID shader)
 	sh->fbStpLoc = glGetUniformLocation(sh->shader, "u_fbStp");
 	sh->texOffsetLoc = glGetUniformLocation(sh->shader, "u_texOffset");
 	sh->hiresHalfLoc = glGetUniformLocation(sh->shader, "u_hiresHalf");
+	sh->a2cLoc = glGetUniformLocation(sh->shader, "u_a2c");
+	sh->cutEdgeLoc = glGetUniformLocation(sh->shader, "u_cutEdge");
 	sh->pbrLoc = glGetUniformLocation(sh->shader, "u_pbr");
 	sh->pbrDepthLoc = glGetUniformLocation(sh->shader, "u_pbrDepth");
 	if (sh->pbrLoc != -1)
@@ -4978,6 +5048,7 @@ static void GR_SetTextureShader(TextureID texture, TexFormat texFormat, GTEShade
 		GR_SetShader(shader->shader);
 		u_bilinearFilterLoc = shader->bilinearFilterLoc;
 		u_anisoTapsLoc = shader->anisoTapsLoc;
+		u_cutEdgeLoc = shader->cutEdgeLoc;
 		u_ditherForceLoc = shader->ditherForceLoc;
 		u_ditherScaleLoc = shader->ditherScaleLoc;
 		u_ditherBiasLoc = shader->ditherBiasLoc;
@@ -5020,6 +5091,7 @@ static void GR_SetTextureShader(TextureID texture, TexFormat texFormat, GTEShade
 		GR_SetShader(shader->shader);
 		u_bilinearFilterLoc = shader->bilinearFilterLoc;
 		u_anisoTapsLoc = shader->anisoTapsLoc;
+		u_cutEdgeLoc = shader->cutEdgeLoc;
 		u_ditherForceLoc = shader->ditherForceLoc;
 		u_ditherScaleLoc = shader->ditherScaleLoc;
 		u_ditherBiasLoc = shader->ditherBiasLoc;
@@ -5062,6 +5134,7 @@ static void GR_SetTextureShader(TextureID texture, TexFormat texFormat, GTEShade
 		GR_SetShader(shader->shader);
 		u_bilinearFilterLoc = shader->bilinearFilterLoc;
 		u_anisoTapsLoc = shader->anisoTapsLoc;
+		u_cutEdgeLoc = shader->cutEdgeLoc;
 		u_ditherForceLoc = shader->ditherForceLoc;
 		u_ditherScaleLoc = shader->ditherScaleLoc;
 		u_ditherBiasLoc = shader->ditherBiasLoc;
@@ -5111,6 +5184,7 @@ static void GR_SetTextureShader(TextureID texture, TexFormat texFormat, GTEShade
 		 * glUniform1i below tolerates). */
 		u_bilinearFilterLoc = shader->bilinearFilterLoc;
 		u_anisoTapsLoc = shader->anisoTapsLoc;
+		u_cutEdgeLoc = shader->cutEdgeLoc;
 		u_ditherForceLoc = shader->ditherForceLoc;
 		/* This program dithers like the others. Left without the cell scale it
 		 * kept the zero a uniform starts with, every fragment fell in one cell
@@ -5449,6 +5523,8 @@ static void GR_SetTextureShader(TextureID texture, TexFormat texFormat, GTEShade
 
 		UC_1f(u_anisoTapsLoc, taps);
 	}
+	if (u_cutEdgeLoc != -1)
+		UC_1f(u_cutEdgeLoc, GR_CutEdge());
 
 	GR_PpLitUniforms(shader->shader);
 
@@ -6800,8 +6876,17 @@ static const char* s_postShaderSrc =
 	"	float cell = max(1.0, floor(0.5 + 1.0 / (u_texSize.y * 1080.0)));\n"
 	"	return grainNoise(floor(gl_FragCoord.xy / (cell * u_fxPixel)), u_time) - 0.5;\n"
 	"}\n"
+	/* 1.12x contrast around mid-grey, rolled into 0 and 1 with matching value
+	 * and slope instead of clipped: the straight line sent every value under
+	 * 14/255 to black, which took the detail out of the game's dark rooms. */
+	"vec3 contrastCurve(vec3 c) {\n"
+	"	vec3 lin = (c - 0.5) * 1.12 + 0.5;\n"
+	"	vec3 lo = c * (0.32 + 2.6667 * c);\n"
+	"	vec3 hi = 1.0 - (1.0 - c) * (0.32 + 2.6667 * (1.0 - c));\n"
+	"	return mix(mix(lin, lo, step(c, vec3(0.15))), hi, step(vec3(0.85), c));\n"
+	"}\n"
 	"vec3 colorGrade(vec3 c) {\n"
-	"	c = (c - 0.5) * 1.12 + 0.5;\n"                       /* contrast */
+	"	c = contrastCurve(c);\n"
 	"	float l = dot(c, vec3(0.299, 0.587, 0.114));\n"
 	"	c = mix(vec3(l), c, 1.15);\n"                        /* saturation */
 	"	c *= vec3(1.06, 1.0, 0.94);\n"                       /* warm tint */
@@ -7050,7 +7135,10 @@ void GR_PostProcess(void)
 	                       (g_cfg_saturation != 1.0f) || (g_cfg_calibBar != 0));
 	const int raWanted = GR_RaWanted();
 
-	if (g_cfg_postProcess <= 0 && g_cfg_tonemap <= 0 && !bcsActive && !raWanted)
+	/* tonemap 4 is the world's own curve (PsyX_modernpost.inc), not this pass's. */
+	const int tmHere = g_cfg_tonemap > 0 && g_cfg_tonemap < 4;
+
+	if (g_cfg_postProcess <= 0 && !tmHere && !bcsActive && !raWanted)
 		return;
 	if (g_postShader == (ShaderID)-1)
 		GR_InitPostProcess();
@@ -7070,7 +7158,7 @@ void GR_PostProcess(void)
 	{
 		/* A built-in filter, the tonemap and the image adjustments go on
 		 * first, so the preset (a display, a film) is the last thing applied. */
-		const int pre = g_cfg_postProcess > 0 || g_cfg_tonemap > 0 || bcsActive;
+		const int pre = g_cfg_postProcess > 0 || tmHere || bcsActive;
 		GLuint raOut;
 
 		if (pre)
@@ -9570,6 +9658,9 @@ static void GR_GpuTimerFrame(int beforeSwap)
 
 #include "PsyX_framegen.inc"
 #include "PsyX_volfog_post.inc"
+#include "PsyX_modernpost.inc"
+#include "PsyX_lighting.inc"
+#include "PsyX_aa.inc"
 
 void GR_SwapWindow()
 {
@@ -9840,6 +9931,8 @@ void GR_SetBlendMode(BlendMode blendMode)
 	                   blendMode == BM_ADD_QUATER_SOURCE) ? 1 : 0;
 	if (u_fogToBlackLoc != -1)
 		UC_1i(u_fogToBlackLoc, g_PsxFogToBlack);
+	if (u_cutEdgeLoc != -1)
+		UC_1f(u_cutEdgeLoc, GR_CutEdge());
 	if (blendMode == BM_NONE)
 	{
 		if (g_PreviousBlendMode != BM_NONE)
@@ -9981,14 +10074,34 @@ struct PcModernDrawBinding { unsigned int textureId; int texFormat, vertexCount;
 extern "C" int Pc_ModernMesh_PrepareDraw(unsigned int, PcModernDrawBinding*);
 extern "C" void Pc_ModernMesh_ApplyLighting(unsigned int, unsigned int);
 
+void GR_ShadowWorldMesh(unsigned int handle)
+{
+    PcModernDrawBinding binding;
+    if (!Pc_ModernMesh_PrepareDraw(handle, &binding) || !binding.indexCount)
+        return;
+    GR_ShadowPassSplit(binding.textureId, TF_32_BIT_RGBA, 0, 0, binding.nativeWidth, binding.nativeHeight, 0, 0);
+    glDrawElements(GL_TRIANGLES, binding.indexCount, GL_UNSIGNED_INT, 0);
+    glBindVertexArray(g_glVertexArray[g_curVertexBuffer ^ 1]);
+    glBindBuffer(GL_ARRAY_BUFFER, g_glVertexBuffer[g_curVertexBuffer ^ 1]);
+}
+
+/* alpha_to_coverage: MASK cutouts of the replacement meshes keep their coverage
+ * down the mip chain, and under MSAA their edges go through alpha-to-coverage. */
+extern "C" { int g_PsyX_AlphaToCoverage = 1; }
+static int s_a2cOn = 0;
+
 int GR_DrawModernMesh(unsigned int mesh_handle, const DRAWENV* env)
 {
 	PcModernDrawBinding binding; GTEShader* modern;
 	if (!Pc_ModernMesh_PrepareDraw(mesh_handle, &binding) || binding.vertexCount < 3)
 		return 0;
 	TextureID texture = binding.textureId; int format = binding.texFormat, count = binding.vertexCount;
+	/* A replaced map chunk is world geometry: it stays in the world's GPU timer
+	 * bucket, and the query switch would cost more than its own draw. */
+	const bool worldMesh = (mesh_handle & 0xC0000000u) == 0xC0000000u;
 	g_PsxPerfCharaVerts += (unsigned int)count;
-	GR_GpuBucket(2);
+	if (!worldMesh)
+		GR_GpuBucket(2);
 	if (format == TF_4_BIT) modern=&g_modern_shader_4;
 	else if (format == TF_8_BIT) modern=&g_modern_shader_8;
 	else if (format == TF_16_BIT) modern=&g_modern_shader_16;
@@ -10009,6 +10122,28 @@ int GR_DrawModernMesh(unsigned int mesh_handle, const DRAWENV* env)
 	 * a desync that also made the next GR_SetDepthFuncAlways(0) early-out. */
 	GR_SetDepthFuncAlways(0);
 	GR_SetTextureShader(texture, (TexFormat)format, modern);
+	/* The modern VAO has no a_geom3d array, so the attribute reads its generic
+	 * value, which defaults to 0: every replacement mesh then took the shader's
+	 * 2D branch, point-sampled at mip 0 whatever the filter setting -- texel
+	 * stairs on cut-out edges up close and shimmer from the missing mips far
+	 * off. The legacy VAO enables the array, so this value never reaches it. */
+	glVertexAttrib1f(a_geom3d, 1.0f);
+	{
+		const int a2c = (g_PsyX_AlphaToCoverage && format == TF_32_BIT_RGBA && modern->a2cLoc != -1)
+		              ? ((s_internalSamples > 1 && s_screenFboOverride == 0 && GR_ScreenFBO() == g_internalFBO) ? 2 : 1)
+		              : 0;
+
+		if (modern->a2cLoc != -1)
+			glUniform1i(modern->a2cLoc, a2c);
+		if (a2c == 2)
+		{
+			glEnable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+			/* The coverage carries the edge; the stored alpha stays what an
+			 * opaque texel writes, for the passes that read it back. */
+			glEnable(GL_SAMPLE_ALPHA_TO_ONE);
+			s_a2cOn = 1;
+		}
+	}
 	/* Per-pixel character lighting: the game side owns the light uniforms and
 	 * the normal map, and clears them for every mesh that is not a skin. */
 	Pc_ModernMesh_ApplyLighting(mesh_handle, modern->shader);
@@ -10037,6 +10172,12 @@ int GR_DrawModernMesh(unsigned int mesh_handle, const DRAWENV* env)
 		glDrawElements(GL_TRIANGLES, binding.indexCount, GL_UNSIGNED_INT, 0);
 	else
 		GR_DrawTriangles(0, count / 3);
+	if (s_a2cOn)
+	{
+		glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+		glDisable(GL_SAMPLE_ALPHA_TO_ONE);
+		s_a2cOn = 0;
+	}
 	glBindVertexArray(g_glVertexArray[g_curVertexBuffer ^ 1]);
 	glBindBuffer(GL_ARRAY_BUFFER, g_glVertexBuffer[g_curVertexBuffer ^ 1]);
 	glUseProgram(0);
@@ -10048,7 +10189,8 @@ int GR_DrawModernMesh(unsigned int mesh_handle, const DRAWENV* env)
 	 * blocking PBO read, a 2 MB copy and a blit, once per mesh. A skinned
 	 * character is a mesh per material: 5-8 for a stock face, 20 for a swap. */
 	g_PreviousDepthFuncAlways = 0; g_PreviousScissorState = -999;
-	GR_GpuBucket(1);
+	if (!worldMesh)
+		GR_GpuBucket(1);
 	return 1;
 }
 

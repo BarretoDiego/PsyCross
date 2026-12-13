@@ -884,9 +884,61 @@ static int PsyX_Pad_MergeAllControllers(LPPADRAW pad)
 	return 1;
 }
 
+/* PSYX_PAD_AT=3-8:10,9-9.2:4000 holds the PSX buttons given in hex (set bit =
+ * pressed, 10 = up, 4000 = cross) from the first to the second second after
+ * start. PSYX_SHOT_AT's twin for runs nobody is watching: keys posted from
+ * outside never reach a window that does not have the focus. */
+static u_short s_padHoldMask  = 0;
+static double  s_padHoldUntil = 0.0;
+
+/* The same timed hold, armed from the game (console `pad`), so an unattended
+ * run can press buttons relative to when gameplay starts, not to boot. */
+extern "C" void PsyX_Pad_HoldButtons(unsigned int mask, double seconds)
+{
+	s_padHoldMask  = (u_short)mask;
+	s_padHoldUntil = SDL_GetTicks() / 1000.0 + seconds;
+}
+
+static u_short PsyX_Pad_TimedButtons()
+{
+	static const char* spec = NULL;
+	static int         asked = 0;
+	const double       now = SDL_GetTicks() / 1000.0;
+	const char*        p;
+	u_short            held = (now < s_padHoldUntil) ? s_padHoldMask : 0;
+
+	if (!asked)
+	{
+		asked = 1;
+		spec = getenv("PSYX_PAD_AT");
+	}
+	for (p = spec; p != NULL && *p != '\0';)
+	{
+		char*         end;
+		const double  from = strtod(p, &end);
+		double        to;
+		unsigned long mask;
+
+		if (end == p || *end != '-')
+			break;
+		p = end + 1;
+		to = strtod(p, &end);
+		if (end == p || *end != ':')
+			break;
+		p = end + 1;
+		mask = strtoul(p, &end, 16);
+		if (end == p)
+			break;
+		if (now >= from && now < to)
+			held |= (u_short)mask;
+		p = (*end == ',') ? end + 1 : end;
+	}
+	return held;
+}
+
 static u_short PsyX_Pad_BuildKbWord(const PsyXKeyboardMapping& mapping)
 {
-	u_short ret = 0xFFFF;
+	u_short ret = (u_short)~PsyX_Pad_TimedButtons();
 
 	if (g_sdlKeyboardState[mapping.kc_square])     ret &= ~0x8000;//Square
 	if (g_sdlKeyboardState[mapping.kc_circle])     ret &= ~0x2000;//Circle

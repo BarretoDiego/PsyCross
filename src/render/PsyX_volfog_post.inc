@@ -26,6 +26,14 @@
 
 #if PSYX_HAS_POSTPROCESS
 
+/* The world post passes, for their GPU timers (PsyX_modernpost.inc). */
+enum { PT_AO, PT_LIGHT, PT_FOG, PT_BLOOM, PT_GRADE, PT_AA, PT_COUNT };
+static int    GR_PtBegin(int pass);
+static void   GR_PtEnd(int slot);
+/* Where the world passes compose this frame, and the depth the chain already resolved (or 0). */
+static GLuint GR_PostTarget(void);
+static GLuint GR_PostSharedDepth(int w, int h);
+
 static GLuint   s_vfpDepthFBO = 0, s_vfpDepthTex = 0;
 static GLuint   s_vfpHalfFBO = 0, s_vfpHalfTex = 0;
 static int      s_vfpW = 0, s_vfpH = 0, s_vfpHW = 0, s_vfpHH = 0;
@@ -218,7 +226,9 @@ static const char* s_vfpCompSrc =
 
 int GR_VolFogPostCapable(void)
 {
-	return !g_grIsGLES && !s_vfpFailed && g_PsxUsePgxp && g_cfg_pgxpZBuffer && !g_PcNativeRender;
+	/* The pass reads the scene target; without it the takeover would switch the
+	 * game's fog off and draw nothing in its place. */
+	return !g_grIsGLES && !s_vfpFailed && g_PsxUsePgxp && g_cfg_pgxpZBuffer && !g_PcNativeRender && g_internalFBO != 0;
 }
 
 static void GR_VfpDestroyTargets(void)
@@ -329,6 +339,8 @@ extern "C" void PsyX_VolFog_Composite(int worldValid)
 	PsyXVolFogPost p;
 	float          ortho[4], vp[4], proj[3], pv[4], ox = 0.0f, oy = 0.0f;
 	GLint          prevVp[4];
+	GLuint         depTex;
+	int            slot;
 
 	if (!worldValid || !begin_scene_flag || !GR_VolFogPostCapable() || !GR_VolFogPostParams(&p))
 		return;
@@ -337,6 +349,7 @@ extern "C" void PsyX_VolFog_Composite(int worldValid)
 	if (!GR_VfpEnsure())
 		return;
 
+	slot = GR_PtBegin(PT_FOG);
 	proj[0] = (float)C2_OFX / 65536.0f;
 	proj[1] = (float)C2_OFY / 65536.0f;
 	proj[2] = (float)C2_H;
@@ -351,6 +364,8 @@ extern "C" void PsyX_VolFog_Composite(int worldValid)
 	vp[3] = (float)g_presentVp[3] / (float)s_vfpH;
 
 	glGetIntegerv(GL_VIEWPORT, prevVp);
+	depTex = GR_PostSharedDepth(s_vfpW, s_vfpH);
+	if (depTex == 0)
 	{
 		/* A blit from a multisample target resolves depth as well. */
 		const GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
@@ -360,13 +375,14 @@ extern "C" void PsyX_VolFog_Composite(int worldValid)
 		glBindFramebuffer(GL_READ_FRAMEBUFFER, g_internalFBO);
 		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, s_vfpDepthFBO);
 		glBlitFramebuffer(0, 0, s_vfpW, s_vfpH, 0, 0, s_vfpW, s_vfpH, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+		depTex = s_vfpDepthTex;
 	}
 	glDisable(GL_DEPTH_TEST);
 	glDisable(GL_BLEND);
 	glDisable(GL_SCISSOR_TEST);
 	glDisable(GL_STENCIL_TEST);
 
-	glActiveTexture(GL_TEXTURE12); glBindTexture(GL_TEXTURE_2D, s_vfpDepthTex);
+	glActiveTexture(GL_TEXTURE12); glBindTexture(GL_TEXTURE_2D, depTex);
 	glActiveTexture(GL_TEXTURE13); glBindTexture(GL_TEXTURE_3D, p.gridTex);
 	glActiveTexture(GL_TEXTURE14); glBindTexture(GL_TEXTURE_3D, p.noiseTex);
 	glActiveTexture(GL_TEXTURE15); glBindTexture(GL_TEXTURE_2D, p.shadowTex);
@@ -406,7 +422,7 @@ extern "C" void PsyX_VolFog_Composite(int worldValid)
 
 	glActiveTexture(GL_TEXTURE13); glBindTexture(GL_TEXTURE_2D, s_vfpHalfTex);
 	glActiveTexture(GL_TEXTURE0);
-	glBindFramebuffer(GL_FRAMEBUFFER, g_internalFBO);
+	glBindFramebuffer(GL_FRAMEBUFFER, GR_PostTarget());
 	glViewport(0, 0, s_vfpW, s_vfpH);
 	glUseProgram(s_vfpComp);
 	glUniform4fv(s_vfpCompVp, 1, vp);
@@ -425,6 +441,7 @@ extern "C" void PsyX_VolFog_Composite(int worldValid)
 	glActiveTexture(GL_TEXTURE14); glBindTexture(GL_TEXTURE_3D, 0);
 	glActiveTexture(GL_TEXTURE15); glBindTexture(GL_TEXTURE_2D, 0);
 	glActiveTexture(GL_TEXTURE0);
+	glBindFramebuffer(GL_FRAMEBUFFER, g_internalFBO);
 	glViewport(prevVp[0], prevVp[1], prevVp[2], prevVp[3]);
 	glEnable(GL_STENCIL_TEST);
 	glUseProgram(0);
@@ -434,6 +451,7 @@ extern "C" void PsyX_VolFog_Composite(int worldValid)
 	g_PreviousDepthMode    = -999;
 	g_PreviousStencilMode  = -999;
 	g_PreviousScissorState = -999;
+	GR_PtEnd(slot);
 }
 
 #else

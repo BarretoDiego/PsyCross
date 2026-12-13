@@ -179,6 +179,7 @@ extern "C" void Shadow_Store(void* addr, float x, float y, float w, unsigned val
  * off the object up close in first person — acceptable; shadows have their own
  * on/off, and it isn't noticeable at third-person camera distances.) */
 extern "C" int g_PsyX_NoShadowCast = 0;
+extern "C" int Pc_WorldMesh_CastsShadow(unsigned int handle);
 /* Set by the game around its world-mesh drawers. Those vertices carry nx = -1,
  * which lets a SEMI-TRANSPARENT world surface (a fence, a grate) cast from the
  * texels the PS1 draws solid. Particles and effects never set it, so a muzzle
@@ -4550,6 +4551,13 @@ void DrawAllSplits()
 			{
 				if (ShadowSplitCanCast(g_splits[i]))
 					DrawShadowCasters(g_splits[i], passBegun);
+				else if (g_splits[i].kind == GPU_SPLIT_MODERN && (g_splits[i].modernHandle & 0xc0000000u) == 0xc0000000u &&
+				         Pc_WorldMesh_CastsShadow(g_splits[i].modernHandle))
+				{
+					extern void GR_ShadowWorldMesh(unsigned int);
+					if (!passBegun) { GR_ShadowPassBegin(); passBegun = true; }
+					GR_ShadowWorldMesh(g_splits[i].modernHandle);
+				}
 			}
 			if (passBegun)
 			{
